@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         SHiFT Auto-Redeemer v27.1 (Proper Multi-Platform)
+// @name         SHiFT Auto-Redeemer v30.1 (Fixed "not exist" loop)
 // @namespace    http://tampermonkey.net/
-// @version      27.1
-// @description  Remembers total platforms, re-enters same code after reload until all platforms used.
+// @version      30.1
+// @description  Fixes infinite skip on "code does not exist" by reloading after each failure.
 // @author       AI
 // @match        https://shift.gearboxsoftware.com/*
 // @grant        GM_setValue
@@ -14,59 +14,34 @@
 (function() {
     'use strict';
 
-const CODES = [
-    "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX",
-    "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
-];
+    // --------------------------------------------------------------
+    // 🔑 ИСХОДНЫЙ МАССИВ КОДОВ (дубликаты удаляются)
+    // --------------------------------------------------------------
+    const RAW_CODES = [
 
-    const STATE_KEY = 'shift_v27_state';
+    ];
+
+    // Удаляем дубликаты
+    const CODES = [...new Map(RAW_CODES.map((c, i) => [c, i])).keys()];
+    console.log(`[SHiFT] Удалено дубликатов: ${RAW_CODES.length - CODES.length}. Осталось: ${CODES.length}`);
+
+    // --------------------------------------------------------------
+    // СОСТОЯНИЕ
+    // --------------------------------------------------------------
+    const STATE_KEY = 'shift_v30_state';
     let state = GM_getValue(STATE_KEY, {
         codeIdx: 0,
-        platIdx: 0,        // current platform (0-based)
-        totalPlatforms: 0, // total number of platforms for the current code (detected on first entry)
+        platIdx: 0,
+        totalPlatforms: 0,
         running: false,
-        pendingReload: false
+        pendingReload: false,
+        waitingForGame: false
     });
     const saveState = () => GM_setValue(STATE_KEY, state);
     const delay = ms => new Promise(r => setTimeout(r, ms));
 
     // --------------------------------------------------------------
-    // UI ELEMENTS
-    // --------------------------------------------------------------
-    function updateProgressDisplay() {
-        const progSpan = document.getElementById('prog');
-        if (progSpan) {
-            const total = state.totalPlatforms || '?';
-            progSpan.textContent = `Code ${state.codeIdx+1}/${CODES.length} | Plat.${state.platIdx+1}/${total}`;
-        }
-        renderStatusTable();
-    }
-
-    // Status table for all codes
-    function renderStatusTable() {
-        const container = document.getElementById('status-table-container');
-        if (!container) return;
-        let html = '<table style="width:100%; font-size:10px; border-collapse:collapse;">';
-        html += '<tr><th>#</th><th>Code (first 8)</th><th>Status</th></tr>';
-        for (let i = 0; i < CODES.length; i++) {
-            const codeShort = CODES[i].slice(0,8)+'…';
-            let statusText = '⏳ waiting';
-            let statusStyle = '';
-            if (i < state.codeIdx) {
-                statusText = '✅ ready';
-                statusStyle = 'color:#4ec9b0;';
-            } else if (i === state.codeIdx) {
-                statusText = `▶ in progress (plat.${state.platIdx+1}/${state.totalPlatforms || '?'})`;
-                statusStyle = 'color:#ce9178;';
-            }
-            html += `<tr style="${statusStyle}"><td>${i+1}</td><td>${codeShort}</td><td>${statusText}</td></tr>`;
-        }
-        html += '</table>';
-        container.innerHTML = html;
-    }
-
-    // --------------------------------------------------------------
-    // HELPER FUNCTIONS
+    // БЫСТРЫЕ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
     // --------------------------------------------------------------
     function setReactValue(input, value) {
         const proto = window.HTMLInputElement.prototype;
@@ -76,12 +51,12 @@ const CODES = [
         ['input', 'change', 'blur'].forEach(e => input.dispatchEvent(new Event(e, { bubbles: true })));
     }
 
-    async function waitForVisible(sel, timeout = 8000) {
+    async function waitForVisible(sel, timeout = 5000) {
         const start = Date.now();
         while (Date.now() - start < timeout) {
             const el = document.querySelector(sel);
             if (el && el.offsetParent !== null) return el;
-            await delay(300);
+            await delay(200);
         }
         return null;
     }
@@ -92,23 +67,13 @@ const CODES = [
     }
 
     function isGameLaunchRequired() {
-        return document.body.textContent.includes('To continue using SHiFT codes, you need to launch a SHiFT-enabled game first!');
+        return document.body.textContent.includes('Чтобы продолжить использование кодов SHiFT, вам нужно сначала запустить игру, где используется SHiFT!');
     }
 
-    async function forceStop(reason) {
-        log(`⛔ STOP: ${reason}`, "error");
-        log(`👉 Click ▶ Start after fixing the issue.`, "info");
-        state.running = false;
-        state.pendingReload = false;
-        saveState();
-        document.getElementById('btn-start').style.display = 'block';
-        document.getElementById('btn-pause').style.display = 'none';
-        renderStatusTable();
+    function isCodeNotExist() {
+        return document.body.textContent.includes('Этот код SHiFT не существует');
     }
 
-    // --------------------------------------------------------------
-    // DETERMINING NUMBER OF PLATFORMS BY BUTTONS
-    // --------------------------------------------------------------
     function getPlatformButtonsCount() {
         const panel = document.getElementById('code_results');
         if (!panel || panel.offsetParent === null) return 0;
@@ -116,208 +81,227 @@ const CODES = [
         return [...btns].filter(b => b.offsetParent !== null).length;
     }
 
-    // --------------------------------------------------------------
-    // PROCESSING RESPONSE AFTER CODE SUBMISSION
-    // --------------------------------------------------------------
-    async function determineStatusAfterSubmit() {
-        await delay(3000);
-        if (isGameLaunchRequired()) return { status: 'need_game', buttonsCount: 0 };
-
+    function getFirstPlatformButton() {
         const panel = document.getElementById('code_results');
-        if (panel && panel.offsetParent !== null) {
-            const buttonsCount = getPlatformButtonsCount();
-            if (buttonsCount > 0) return { status: 'panel', buttonsCount: buttonsCount };
-        }
-
-        // No buttons — check errors
-        const instr = document.getElementById('shift_code_instructions');
-        const instrText = instr && instr.offsetParent !== null ? instr.textContent : '';
-        const panelText = panel && panel.offsetParent !== null ? panel.textContent : '';
-        const combined = instrText + panelText;
-
-        if (combined.includes('SHiFT code has expired')) return { status: 'expired', buttonsCount: 0 };
-        if (combined.includes('invalid') || combined.includes('Invalid code')) return { status: 'invalid', buttonsCount: 0 };
-        if (combined.includes('Your code has been used') || combined.includes('This SHiFT code has already been used')) return { status: 'used', buttonsCount: 0 };
-
-        return { status: 'loading', buttonsCount: 0 };
+        if (!panel || panel.offsetParent === null) return null;
+        const btns = panel.querySelectorAll('input[type="submit"].redeem_button');
+        const visible = [...btns].filter(b => b.offsetParent !== null);
+        return visible.length > 0 ? visible[0] : null;
     }
 
     // --------------------------------------------------------------
-    // HANDLING RELOAD (AFTER CLICKING A PLATFORM)
+    // UI
     // --------------------------------------------------------------
-    async function handleReload() {
-        log("🔄 Page reloaded. Continuing the same code...", "info");
-        await delay(2000); // let DOM load
-
-        if (isGameLaunchRequired()) {
-            await forceStop('requires launching SHiFT game');
-            return;
+    function updateProgressDisplay() {
+        const progSpan = document.getElementById('prog');
+        if (progSpan) {
+            const total = state.totalPlatforms ? `/${state.totalPlatforms}` : '';
+            progSpan.textContent = `Код ${state.codeIdx+1}/${CODES.length} | Пл.${state.platIdx+1}${total}`;
         }
+        renderStatusTable();
+    }
 
-        // Increment platform counter (since we just clicked one)
-        state.platIdx++;
-        state.pendingReload = false;
+    function renderStatusTable() {
+        const container = document.getElementById('code-status-table');
+        if (!container) return;
+        let html = '<table style="width:100%; font-size:10px;">';
+        for (let i = 0; i < CODES.length; i++) {
+            const short = CODES[i].slice(0,8)+'...';
+            let status = '', cls = '';
+            if (i < state.codeIdx) { status = '✅ готов'; cls = 'status-done'; }
+            else if (i === state.codeIdx) {
+                if (state.totalPlatforms > 0 && state.platIdx >= state.totalPlatforms) status = '✅ готов';
+                else status = `▶ в процессе (${state.platIdx+1}${state.totalPlatforms?'/'+state.totalPlatforms:''})`;
+                cls = 'status-active';
+            } else { status = '⏳ ожидает'; cls = 'status-wait'; }
+            html += `<tr class="${cls}"><td>${i+1}</td><td>${short}</td><td>${status}</td></tr>`;
+        }
+        html += '</table>';
+        container.innerHTML = html;
+    }
+
+    function stopForGameLaunch() {
+        log("🎮 ТРЕБУЕТСЯ ЗАПУСТИТЬ ИГРУ. Нажмите кнопку '✅ Я запустил игру' после запуска.", "error");
+        state.running = false;
+        state.waitingForGame = true;
         saveState();
+        document.getElementById('btn-start').style.display = 'none';
+        document.getElementById('btn-pause').style.display = 'none';
+        document.getElementById('btn-resume-game').style.display = 'block';
         updateProgressDisplay();
+    }
 
-        // Check if all platforms are used
-        if (state.totalPlatforms > 0 && state.platIdx >= state.totalPlatforms) {
-            log(`✅ Code ${state.codeIdx+1} fully processed (all ${state.totalPlatforms} platforms). Moving to next.`, "success");
-            state.codeIdx++;
-            state.platIdx = 0;
-            state.totalPlatforms = 0;
-            saveState();
-            updateProgressDisplay();
-            await delay(1000);
-            runLoop();
-            return;
-        }
-
-        // Otherwise continue with the same code — re-enter it
-        log(`⏳ Re-entering the same code for platform ${state.platIdx+1}/${state.totalPlatforms}...`, "info");
-        await delay(1000);
-        runLoop(); // will re-enter the code
+    function resumeAfterGameLaunch() {
+        log("✅ Игра запущена. Продолжаем...", "success");
+        state.waitingForGame = false;
+        state.running = true;
+        saveState();
+        document.getElementById('btn-start').style.display = 'none';
+        document.getElementById('btn-pause').style.display = 'block';
+        document.getElementById('btn-resume-game').style.display = 'none';
+        updateProgressDisplay();
+        setTimeout(() => runLoop(), 1000);
     }
 
     // --------------------------------------------------------------
-    // MAIN LOOP
+    // ОСНОВНОЙ ЦИКЛ (ускоренный, с исправлением "не существует")
     // --------------------------------------------------------------
     async function runLoop() {
-        if (!state.running) return;
+        if (!state.running || state.waitingForGame) return;
         if (state.codeIdx >= CODES.length) {
-            log("🎉 All codes processed!", "success");
+            log("🎉 Все коды обработаны!", "success");
             state.running = false;
             saveState();
-            renderStatusTable();
+            updateProgressDisplay();
             return;
         }
+        if (state.pendingReload) return;
 
-        if (isGameLaunchRequired()) {
-            await forceStop('requires launching SHiFT game');
-            return;
-        }
-
-        if (!isSubmitEnabled()) {
-            log("⚠️ Submit button inactive. Reloading page...", "error");
-            location.reload();
-            return;
-        }
+        // Проверяем только требование запустить игру (оно глобальное и не меняется без перезагрузки)
+        if (isGameLaunchRequired()) { stopForGameLaunch(); return; }
 
         const code = CODES[state.codeIdx];
-        const codeShort = code.slice(0,8)+'…';
-        log(`🔑 Code ${state.codeIdx+1}/${CODES.length} '${codeShort}' | Platform ${state.platIdx+1}/${state.totalPlatforms || '?'}`, "action");
+        const short = code.slice(0,8)+'...';
+        log(`🔑 ${state.codeIdx+1}/${CODES.length} ${short} | пл.${state.platIdx+1}${state.totalPlatforms?'/'+state.totalPlatforms:''}`, "action");
         updateProgressDisplay();
 
-        const input = await waitForVisible('#shift_code_input', 6000);
-        const submit = await waitForVisible('#shift_code_check', 5000);
+        const input = await waitForVisible('#shift_code_input', 4000);
+        const submit = await waitForVisible('#shift_code_check', 4000);
         if (!input || !submit || submit.disabled) {
-            log("❌ Form issue. Reloading...", "error");
+            log("❌ Форма недоступна. Перезагрузка...", "error");
             location.reload();
             return;
         }
 
         setReactValue(input, code);
-        await delay(600);
+        await delay(300);
         submit.click();
-        log("📤 Code submitted. Waiting for response...", "info");
+        log("📤 Отправлено", "info");
 
-        let result = null;
-        for (let i = 0; i < 15; i++) {
-            result = await determineStatusAfterSubmit();
-            if (result.status !== 'loading') break;
-            if (i === 5) log("⏳ Still waiting for server...", "info");
-            await delay(1000);
+        // Ожидание ответа (макс 10 сек, проверка каждые 500 мс)
+        let resultStatus = 'loading';
+        let buttonsCount = 0;
+        for (let i = 0; i < 20; i++) {
+            await delay(500);
+            if (isGameLaunchRequired()) { resultStatus = 'need_game'; break; }
+            if (isCodeNotExist()) { resultStatus = 'not_exist'; break; }
+            const btns = getPlatformButtonsCount();
+            if (btns > 0) { resultStatus = 'panel'; buttonsCount = btns; break; }
+            const txt = document.body.textContent || '';
+            if (txt.includes('уже использован')) { resultStatus = 'used'; break; }
+            if (txt.includes('Срок действия истек')) { resultStatus = 'expired'; break; }
+            if (txt.includes('недействителен')) { resultStatus = 'invalid'; break; }
         }
 
-        if (!result || result.status === 'loading') {
-            log("❌ Response timeout. Reloading page...", "error");
-            location.reload();
-            return;
-        }
+        log(`📊 ${resultStatus}`, "info");
 
-        if (result.status === 'need_game') {
-            await forceStop('requires launching SHiFT game');
-            return;
-        }
+        if (resultStatus === 'need_game') { stopForGameLaunch(); return; }
 
-        log(`📊 Status: ${result.status} (buttons: ${result.buttonsCount})`, "info");
-
-        // If code is unusable (no buttons)
-        if (result.status === 'used' || result.status === 'expired' || result.status === 'invalid') {
-            let reason = '';
-            if (result.status === 'used') reason = 'fully used';
-            else if (result.status === 'expired') reason = 'expired';
-            else reason = 'invalid';
-            log(`⚠️ Code ${codeShort} ${reason}. Moving to next.`, "invalid");
+        // НЕ СУЩЕСТВУЕТ -> перезагружаем страницу, чтобы сбросить сообщение, и переходим к следующему коду
+        if (resultStatus === 'not_exist') {
+            log("❌ Код не существует. Пропускаем.", "invalid");
             state.codeIdx++;
             state.platIdx = 0;
             state.totalPlatforms = 0;
             saveState();
             updateProgressDisplay();
-            await delay(1000);
-            return runLoop();
-        }
-
-        // Success: panel with buttons appeared
-        if (result.status === 'panel' && result.buttonsCount > 0) {
-            // If totalPlatforms not set yet (first time for this code) — remember
-            if (state.totalPlatforms === 0) {
-                state.totalPlatforms = result.buttonsCount;
-                saveState();
-                log(`📌 Detected ${state.totalPlatforms} platforms for this code. Will process ${state.totalPlatforms} times.`, "info");
-                updateProgressDisplay();
-            }
-
-            // Find button for current platform (by platIdx index)
-            const panel = document.getElementById('code_results');
-            const btns = panel.querySelectorAll('input[type="submit"].redeem_button');
-            const visibleBtns = [...btns].filter(b => b.offsetParent !== null);
-            if (state.platIdx >= visibleBtns.length) {
-                log(`⚠️ Unexpected: fewer buttons than expected. Moving to next code.`, "error");
-                state.codeIdx++;
-                state.platIdx = 0;
-                state.totalPlatforms = 0;
-                saveState();
-                updateProgressDisplay();
-                await delay(1000);
-                return runLoop();
-            }
-
-            const btn = visibleBtns[state.platIdx];
-            const btnText = btn.value?.trim() || 'platform button';
-            log(`🖱 Clicking platform ${state.platIdx+1}/${state.totalPlatforms}: "${btnText}"`, "action");
-            btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            await delay(500);
-            state.pendingReload = true;
-            saveState();
-            btn.click(); // → page will reload, handleReload() will be called
+            // Принудительная перезагрузка для очистки сообщения
+            location.reload();
             return;
         }
 
-        // Fallback
-        log("❓ Unknown status. Reloading and trying the same code.", "error");
+        if (['used','expired','invalid'].includes(resultStatus)) {
+            let reason = {used:'использован',expired:'просрочен',invalid:'недействителен'}[resultStatus];
+            log(`⚠️ ${reason}. Следующий.`, "used");
+            state.codeIdx++;
+            state.platIdx = 0;
+            state.totalPlatforms = 0;
+            saveState();
+            updateProgressDisplay();
+            await delay(500);
+            runLoop();
+            return;
+        }
+
+        if (resultStatus === 'panel') {
+            if (state.totalPlatforms === 0) {
+                state.totalPlatforms = buttonsCount;
+                log(`📌 Платформ: ${state.totalPlatforms}`, "info");
+                saveState(); updateProgressDisplay();
+            }
+            const btn = getFirstPlatformButton();
+            if (!btn) {
+                log("⚠️ Кнопка не найдена. Пропуск.", "error");
+                state.codeIdx++;
+                state.platIdx = 0;
+                state.totalPlatforms = 0;
+                saveState(); updateProgressDisplay();
+                await delay(500);
+                runLoop();
+                return;
+            }
+            log(`🖱 ${btn.value} (${state.platIdx+1}/${state.totalPlatforms})`, "action");
+            btn.scrollIntoView({ block: 'center' });
+            await delay(300);
+            state.platIdx++;
+            if (state.platIdx >= state.totalPlatforms) {
+                log(`✅ Код ${state.codeIdx+1} полностью готов.`, "success");
+                state.codeIdx++;
+                state.platIdx = 0;
+                state.totalPlatforms = 0;
+                state.pendingReload = false;
+                saveState(); updateProgressDisplay();
+                btn.click();
+                return;
+            } else {
+                state.pendingReload = true;
+                saveState();
+                btn.click();
+                return;
+            }
+        }
+        // fallback
+        log("❓ Неизвестно. Перезагрузка.", "error");
         location.reload();
     }
 
+    async function handleReload() {
+        log("🔄 Перезагрузка. Восстановление...", "info");
+        await delay(1500);
+        if (isGameLaunchRequired()) { stopForGameLaunch(); return; }
+        if (state.pendingReload && state.totalPlatforms > 0) {
+            state.pendingReload = false;
+            saveState();
+            log(`⏳ Продолжаем код ${state.codeIdx+1}, платформа ${state.platIdx+1}/${state.totalPlatforms}`, "info");
+            updateProgressDisplay();
+            await delay(800);
+            runLoop();
+            return;
+        }
+        if (state.running) {
+            log("🟢 Возобновление...", "info");
+            await delay(1000);
+            runLoop();
+        }
+    }
+
     // --------------------------------------------------------------
-    // USER INTERFACE
+    // ПОЛЬЗОВАТЕЛЬСКИЙ ИНТЕРФЕЙС
     // --------------------------------------------------------------
     GM_addStyle(`
         #shift-ui { position:fixed; top:10px; right:10px; background:#1a1a2e; color:#eee;
             padding:12px; border-radius:8px; z-index:9999; font-family:monospace; font-size:12px;
-            box-shadow:0 4px 20px rgba(0,0,0,0.7); min-width:360px; max-height:80vh; display:flex; flex-direction:column; }
-        #shift-ui header { font-weight:bold; margin-bottom:8px; border-bottom:1px solid #444; padding-bottom:6px; display:flex; justify-content:space-between; }
+            box-shadow:0 4px 20px rgba(0,0,0,0.7); width:360px; max-height:85vh; display:flex; flex-direction:column; }
         #shift-ui button { background:#16213e; color:#00d4aa; border:1px solid #444; padding:6px; margin:3px 0; cursor:pointer; border-radius:4px; }
         #shift-ui button:hover { background:#1f3052; }
-        #status-table-container { max-height: 200px; overflow-y: auto; margin-top: 10px; border: 1px solid #444; border-radius:4px; background:#0f0f1a; padding:4px; }
-        #status-table-container table { width:100%; border-collapse:collapse; }
-        #status-table-container th, #status-table-container td { text-align:left; padding:2px 4px; border-bottom:1px solid #333; }
-        #shift-log { flex:1; overflow-y:auto; background:#0f0f1a; padding:8px; border-radius:4px; margin-top:8px; font-size:11px; max-height: 300px; }
+        #shift-log { flex:1; overflow-y:auto; background:#0f0f1a; padding:8px; border-radius:4px; margin-top:8px; font-size:11px; max-height:200px; }
+        #code-status-table { max-height:300px; overflow-y:auto; background:#0f0f1a; border-radius:4px; margin:8px 0; padding:4px; font-size:10px; }
         .log { margin:2px 0; padding:2px 4px; border-left:3px solid #555; }
-        .log.info{border-color:#569cd6;color:#9cdcfe}.log.success{border-color:#4ec9b0;color:#4ec9b0}
-        .log.used{border-color:#dcdcaa;color:#dcdcaa}.log.invalid{border-color:#f44747;color:#f44747}
-        .log.error{border-color:#ff6b6b;color:#ff6b6b}.log.action{border-color:#ce9178;color:#ce9178}
-        .button-row { display: flex; gap: 8px; margin-top: 5px; }
+        .log.info{border-color:#569cd6}.log.success{border-color:#4ec9b0}.log.used{border-color:#dcdcaa}.log.invalid{border-color:#f44747}.log.error{border-color:#ff6b6b}.log.action{border-color:#ce9178}
+        .status-done{color:#4ec9b0}.status-active{color:#ce9178;font-weight:bold}.status-wait{color:#888}
+        .button-row{display:flex;gap:8px;margin:5px 0}
+        table{width:100%;border-collapse:collapse} td{padding:2px 4px;border-bottom:1px solid #333}
+        #btn-resume-game{display:none;background:#2a6b3c;color:white;font-weight:bold}
     `);
 
     function createUI() {
@@ -325,96 +309,90 @@ const CODES = [
         const panel = document.createElement('div');
         panel.id = 'shift-ui';
         panel.innerHTML = `
-            <header><span>⚙ SHiFT Auto v27.1</span><span id="prog" style="font-size:10px;color:#888">Ready</span></header>
+            <header><span>⚙ SHiFT Auto v30.1</span><span id="prog"></span></header>
             <div class="button-row">
-                <button id="btn-start" style="flex:1">▶ Start</button>
-                <button id="btn-pause" style="display:none; flex:1">⏸ Pause</button>
-                <button id="btn-skip" style="flex:1">⏩ Skip Code</button>
+                <button id="btn-start" style="flex:1">▶ Старт</button>
+                <button id="btn-pause" style="display:none; flex:1">⏸ Пауза</button>
+                <button id="btn-skip" style="flex:1">⏩ Пропустить</button>
             </div>
-            <button id="btn-reset">↻ Reset Progress</button>
-            <div id="status-table-container">Loading...</div>
+            <button id="btn-resume-game" style="display:none;">✅ Я запустил игру</button>
+            <button id="btn-reset">↻ Сброс</button>
+            <div id="code-status-table"></div>
             <div id="shift-log"></div>
         `;
         document.body.appendChild(panel);
-
         document.getElementById('btn-start').onclick = () => {
+            if (state.waitingForGame) state.waitingForGame = false;
             state.running = true;
+            state.pendingReload = false;
             saveState();
             document.getElementById('btn-start').style.display = 'none';
             document.getElementById('btn-pause').style.display = 'block';
+            document.getElementById('btn-resume-game').style.display = 'none';
             updateProgressDisplay();
             runLoop();
         };
         document.getElementById('btn-pause').onclick = () => {
             state.running = false;
+            state.waitingForGame = false;
             saveState();
             document.getElementById('btn-start').style.display = 'block';
             document.getElementById('btn-pause').style.display = 'none';
-            log("⏸ Pause", "info");
+            document.getElementById('btn-resume-game').style.display = 'none';
+            log("⏸ Пауза", "info");
         };
         document.getElementById('btn-skip').onclick = () => {
-            if (!state.running) { log("Script not running. Click Start.", "info"); return; }
-            const skippedCode = CODES[state.codeIdx];
-            const short = skippedCode.slice(0,8)+'…';
-            log(`⏩ Forced skip of code ${state.codeIdx+1} '${short}'`, "action");
-            state.codeIdx++;
-            state.platIdx = 0;
-            state.totalPlatforms = 0;
-            state.pendingReload = false;
-            saveState();
-            updateProgressDisplay();
+            if (!state.running) { log("Не запущен", "info"); return; }
+            log(`⏩ Пропуск кода ${state.codeIdx+1}`, "action");
+            state.codeIdx++; state.platIdx = 0; state.totalPlatforms = 0;
+            state.pendingReload = false; state.waitingForGame = false;
+            saveState(); updateProgressDisplay();
             if (state.codeIdx >= CODES.length) {
-                log("🎉 All codes processed!", "success");
+                log("Все коды обработаны!", "success");
                 state.running = false;
                 document.getElementById('btn-start').style.display = 'block';
                 document.getElementById('btn-pause').style.display = 'none';
-            } else {
-                runLoop();
-            }
+            } else runLoop();
+        };
+        document.getElementById('btn-resume-game').onclick = () => {
+            if (state.waitingForGame) resumeAfterGameLaunch();
         };
         document.getElementById('btn-reset').onclick = () => {
-            state = {
-                codeIdx: 0,
-                platIdx: 0,
-                totalPlatforms: 0,
-                running: false,
-                pendingReload: false
-            };
-            saveState();
-            updateProgressDisplay();
+            state = { codeIdx:0, platIdx:0, totalPlatforms:0, running:false, pendingReload:false, waitingForGame:false };
+            saveState(); updateProgressDisplay();
             document.getElementById('btn-start').style.display = 'block';
             document.getElementById('btn-pause').style.display = 'none';
-            log("↻ Progress reset (will start from first code)", "info");
+            document.getElementById('btn-resume-game').style.display = 'none';
+            log("↻ Прогресс сброшен", "info");
         };
+        renderStatusTable();
     }
 
-    function log(msg, type = "info") {
-        const logEl = document.getElementById('shift-log');
-        if (!logEl) { console.log(`[SHiFT] ${msg}`); return; }
+    function log(msg, type="info") {
+        const el = document.getElementById('shift-log');
+        if (!el) { console.log(`[SHiFT] ${msg}`); return; }
         const line = document.createElement('div');
         line.className = `log ${type}`;
         line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-        logEl.appendChild(line);
-        logEl.scrollTop = logEl.scrollHeight;
-        console.log(`[SHiFT] [${type.toUpperCase()}] ${msg}`);
+        el.appendChild(line);
+        el.scrollTop = el.scrollHeight;
     }
 
     // --------------------------------------------------------------
-    // LAUNCH
+    // ЗАПУСК
     // --------------------------------------------------------------
     setTimeout(async () => {
         createUI();
         updateProgressDisplay();
-        if (state.pendingReload) {
-            await handleReload();
-        } else if (state.running) {
-            log("🟢 Resuming saved progress...", "info");
+        if (state.pendingReload) await handleReload();
+        else if (state.running) {
+            log("🟢 Возобновление...", "info");
             document.getElementById('btn-start').style.display = 'none';
             document.getElementById('btn-pause').style.display = 'block';
-            await delay(2000);
+            await delay(1000);
             runLoop();
         } else {
-            log("🟢 v27.1 loaded. Click ▶ Start.", "info");
+            log(`🟢 v30.1 (исправлен бесконечный пропуск "не существует"). Дубликатов: ${RAW_CODES.length - CODES.length}`, "info");
         }
-    }, 1000);
+    }, 500);
 })();

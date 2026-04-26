@@ -7,7 +7,8 @@ This project contains a Tampermonkey userscript that automates the redemption of
 - **Multi-Platform Support**: Automatically handles codes that can be redeemed on multiple platforms (PC, Xbox, PlayStation, etc.).
 - **Progress Persistence**: Remembers the current code and platform across page reloads, so you don't lose progress.
 - **User Interface**: Provides an on-page UI with start/pause buttons, progress display, and a status table for all codes.
-- **Error Handling**: Detects expired, invalid, or already used codes and skips them automatically.
+- **Error Handling**: Detects expired, invalid, already used, or non-existent codes and skips them automatically.
+- **Loop Fix**: Reloads after a "code does not exist" error to prevent infinite retry loops.
 - **Manual Controls**: Allows pausing, skipping current code, or resetting progress.
 
 ## Installation
@@ -59,7 +60,7 @@ This project contains a Tampermonkey userscript that automates the redemption of
 
 ## Version
 
-Current version: 27.1
+Current version: 30.1
 
 ## License
 
